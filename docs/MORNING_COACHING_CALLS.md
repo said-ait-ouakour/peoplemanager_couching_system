@@ -18,7 +18,7 @@ For general usage (CLI, HTTP routes, tests), see [`USAGE_AND_TESTS.md`](USAGE_AN
 
 | Path | How it is triggered | Morning 09:30–10:00 London outbound rule |
 |------|---------------------|------------------------------------------|
-| **Scheduled daily batch** | `ENABLE_SCHEDULER=1`, job id `daily_all_concepts`, cron `DAILY_CRON` (default `30 9 * * mon-fri`), timezone `SCHEDULER_TZ` (default `Europe/London`) | **Yes.** `_scheduled_daily()` blocks weekends before `process_concept(..., enforce_scheduled_morning_window=True)` |
+| **Scheduled daily batch** | `ENABLE_SCHEDULER=1`, job id `daily_all_concepts`, cron `DAILY_CRON` (default `30 9 * * mon-fri`), timezone `SCHEDULER_TZ` (default `Europe/London`) | **Yes.** `_scheduled_daily()` blocks weekends and bank holidays before `process_concept(..., enforce_scheduled_morning_window=True)` |
 | **HTTP** `POST /run-all`, `/run/{concept}`, `/run/{concept}/advisors` | Manual or external caller | **No** enforcement flag |
 | **CLI** `python -m advisor_daily_workflow` | Operator | **No** enforcement flag |
 
@@ -32,11 +32,19 @@ Functions: `_scheduled_daily_allowed()` in `main.py` and `_scheduled_morning_out
 
 - **Timezone:** `Europe/London` (local time, including BST/GMT as applicable).
 - **Allowed outbound dial window:** Monday-Friday from **09:30:00** through **10:00:59** on the London clock.
-- **Weekends:** scheduled initial outbound batches are blocked on Saturday/Sunday before advisor processing starts.
+- **Weekends and bank holidays:** scheduled initial outbound batches are blocked on Saturday/Sunday and on England and Wales bank holidays before advisor processing starts.
+
+### 3.0 Days off and leave (all paths, scheduled and manual)
+
+No coaching call or redial goes out on a weekend, a bank holiday, or to an adviser on approved leave. These checks apply to the scheduler **and** to HTTP/CLI runs, because they sit in adviser mapping and in the recall poll.
+
+- **Bank holidays:** `working_days.py` holds the England and Wales list (2026–2027; add each new year from gov.uk). `COACHING_EXTRA_NON_WORKING_DAYS=YYYY-MM-DD,...` adds more days off. When a concept's Supabase project has a `bank_holidays` table (T&B CRM), it is checked as well; People Manager's project has none, so the built-in list alone applies there.
+- **Leave:** per concept, `supabase_leave_table` in `concepts.py`. T&B reads `leave_requests` (`user_id` = `users.id`, `status = 'approved'`, `start_date <= today <= end_date`); half days count as leave. If the lookup fails, that adviser is skipped (`reason=leave_lookup_failed`). People Manager has no leave data yet (`supabase_leave_table: None`), so PM advisers are **not** checked for leave.
+- **Recalls:** `process_recalls_for_today()` returns before redialling on a weekend or bank holiday, even with `RECALL_POLL_IGNORE_LONDON_HOURS=1`.
 
 ### 3.1 When the batch starts outside the window
 
-If the daily job fires on a **weekend**, `_scheduled_daily()` returns before processing any concept. If it fires **before** 09:30 or **after** 10:00:59 (misfire, clock skew, delay), `ConceptWorkflow.run()` **aborts that concept’s run** immediately: no advisor processing for that concept in that invocation.
+If the daily job fires on a **weekend or bank holiday**, `_scheduled_daily()` returns before processing any concept. If it fires **before** 09:30 or **after** 10:00:59 (misfire, clock skew, delay), `ConceptWorkflow.run()` **aborts that concept’s run** immediately: no advisor processing for that concept in that invocation.
 
 ### 3.2 When the batch starts inside the window but runs past 10:00
 
@@ -88,7 +96,7 @@ sequenceDiagram
     participant VAPI as VAPI outbound
 
     Cron->>Main: 09:30 London (default)
-    alt Weekend in scheduler timezone
+    alt Weekend or bank holiday in scheduler timezone
         Main-->>Cron: skip, no concept processing
     else Weekday
         loop Each concept
@@ -165,7 +173,8 @@ See `.env.example` for full templates.
 | Area | Location |
 |------|----------|
 | Scheduled daily + recall job registration | `main.py` (`lifespan`, `_scheduled_daily`, `_scheduled_recall_poll`) |
-| Scheduled weekend gate | `main.py` — `_scheduled_daily_allowed`, `_scheduled_daily` |
+| Scheduled weekend / bank holiday gate | `main.py` — `_scheduled_daily_allowed`, `_scheduled_daily`; list in `working_days.py` |
+| Days off and leave (all paths) | `workflow_engine.py` — `is_non_working_day`, `is_on_leave`, `map_advisors_to_supabase_phone`, `process_recalls_for_today` |
 | Morning outbound window (scheduled only) | `workflow_engine.py` — `_scheduled_morning_outbound_dial_allowed`, `run()`, `process_single_advisor()`, `process_concept(..., enforce_scheduled_morning_window=...)` |
 | Recall morning gate (weekday + time) | `workflow_engine.py` — `_is_morning_coaching_recall_window`, `process_recalls_for_today` |
 | Objective of the day | `hubstaff.build_objective_of_the_day`, merged in `build_daily_payload` |
