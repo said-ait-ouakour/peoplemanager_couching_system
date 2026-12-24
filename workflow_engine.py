@@ -26,6 +26,7 @@ from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_ex
 
 from concepts import ResolvedConcept, get_concept_definition
 from dates_london import london_today_date, yesterday_london_iso, yesterday_london_utc_bounds
+from working_days import is_non_working_day as is_non_working_date
 from hubstaff import (
     HubstaffSummary,
     build_objective_of_the_day,
@@ -42,6 +43,15 @@ from training_progress import (
 
 logger = logging.getLogger("advisor-orchestration")
 LONDON = ZoneInfo("Europe/London")
+
+# Optional per-project table (present in the T&B CRM project, absent in People Manager).
+BANK_HOLIDAYS_TABLE = "bank_holidays"
+BANK_HOLIDAYS_REGION = "england-and-wales"
+
+
+class LeaveLookupError(RuntimeError):
+    """Leave could not be checked; the adviser is skipped rather than risk a call during leave."""
+
 
 # Load project .env for direct module/CLI usage (does not override already-exported env vars).
 load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
@@ -444,6 +454,7 @@ def resolve_concept_from_env(concept_id: str) -> ResolvedConcept:
         supabase_service_role_key=supabase_key,
         vapi_assistant_id=_req(raw["vapi_assistant_id_env"]),
         vapi_phone_number_id=vapi_phone_number_id,
+        supabase_leave_table=raw.get("supabase_leave_table"),
     )
 
 
@@ -610,12 +621,81 @@ class ConceptWorkflow:
         row = self.fetch_supabase_user_row(email="", mongo_user_id_str=mongo_user_id_str)
         return row.get(self.concept.supabase_phone_col) if row else None
 
+    def _supabase_lists_bank_holiday(self, today: date) -> bool:
+        """
+        Extra check against this concept's ``bank_holidays`` table, when the project has one.
+
+        Projects without the table (People Manager) or a failed query fall back to the built-in
+        list in ``working_days`` alone; the failure is logged once per day, never raised.
+        """
+        cache: Dict[str, bool] = self.__dict__.setdefault("_db_bank_holiday_cache", {})
+        key = today.isoformat()
+        if key in cache:
+            return cache[key]
+        try:
+            res = (
+                self.supabase.table(BANK_HOLIDAYS_TABLE)
+                .select("observed_on")
+                .eq("observed_on", key)
+                .eq("region", BANK_HOLIDAYS_REGION)
+                .limit(1)
+                .execute()
+            )
+            listed = bool(res.data)
+        except Exception as exc:  # noqa: BLE001 - table missing in PM project; built-in list still applies
+            logger.info(
+                "[%s] %s lookup unavailable (%s); using built-in bank holiday list",
+                self.concept.concept_id,
+                BANK_HOLIDAYS_TABLE,
+                exc,
+            )
+            listed = False
+        cache[key] = listed
+        return listed
+
+    def is_non_working_day(self, today: Optional[date] = None) -> bool:
+        """Weekend or England and Wales bank holiday (London date): no coaching calls or redials."""
+        today = today or london_today_date()
+        if is_non_working_date(today):
+            return True
+        return self._supabase_lists_bank_holiday(today)
+
+    def is_on_leave(self, user_id: Any, today: Optional[date] = None) -> bool:
+        """
+        Approved leave covering today. Half days count as leave (any overlap skips the call).
+
+        Returns False when the concept has no leave table. Raises ``LeaveLookupError`` when the
+        lookup fails, so the caller skips the adviser instead of risking a call during leave.
+        """
+        table = self.concept.supabase_leave_table
+        if not table:
+            return False
+        day = (today or london_today_date()).isoformat()
+        try:
+            res = (
+                self.supabase.table(table)
+                .select("id")
+                .eq("user_id", user_id)
+                .eq("status", "approved")
+                .lte("start_date", day)
+                .gte("end_date", day)
+                .limit(1)
+                .execute()
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise LeaveLookupError(f"{table} lookup failed for user_id={user_id}: {exc}") from exc
+        return bool(res.data)
+
     def map_advisors_to_supabase_phone(
         self, mongo_advisors: List[Dict[str, Any]]
     ) -> List[AdvisorRecord]:
         valid: List[AdvisorRecord] = []
         mode = self.concept.supabase_lookup_mode
         c = self.concept
+        if self.is_non_working_day():
+            logger.info("[%s] No coaching calls today: weekend or bank holiday", c.concept_id)
+            self._write_concept_log("mapping", "no calls: weekend or bank holiday")
+            return valid
         for advisor in mongo_advisors:
             email = (advisor.get("email") or "").strip().lower()
             name = (advisor.get("name") or "Unknown advisor").strip()
@@ -642,8 +722,25 @@ class ConceptWorkflow:
                     f"skipped advisor name={name} email={email or '?'} mongo_user_id={mongo_id_str} reason=no_supabase_user_match",
                 )
                 continue
-            phone = row.get(c.supabase_phone_col)
             advisor_id_raw = row.get(c.supabase_advisor_id_col)
+            has_advisor_id = advisor_id_raw is not None and str(advisor_id_raw).strip() != ""
+            try:
+                # Missing advisor id is skipped (and logged) further down.
+                on_leave = has_advisor_id and self.is_on_leave(advisor_id_raw)
+            except LeaveLookupError as exc:
+                logger.warning("Skipping advisor %s: %s", email or mongo_id_str, exc)
+                self._write_concept_log(
+                    "mapping",
+                    f"skipped advisor name={name} email={email or '?'} mongo_user_id={mongo_id_str} reason=leave_lookup_failed",
+                )
+                continue
+            if on_leave:
+                self._write_concept_log(
+                    "mapping",
+                    f"skipped advisor name={name} email={email or '?'} mongo_user_id={mongo_id_str} reason=on_leave",
+                )
+                continue
+            phone = row.get(c.supabase_phone_col)
             if not phone:
                 logger.info(
                     "Skipping advisor %s: no phone in Supabase users row",
@@ -1320,6 +1417,12 @@ class ConceptWorkflow:
             "skipped_max_attempts": 0,
             "failed": 0,
         }
+        # Before the hours checks, so RECALL_POLL_IGNORE_LONDON_HOURS cannot redial on a day off.
+        if self.is_non_working_day():
+            stats["skipped_outside_hours"] += 1
+            logger.info("Recall poll skipped: weekend or bank holiday for concept=%s", self.concept.concept_id)
+            self._write_concept_log("recall", "no redials: weekend or bank holiday")
+            return stats
         if not _recall_poll_ignore_london_hours():
             if _recall_use_morning_window_only():
                 if not _is_morning_coaching_recall_window():

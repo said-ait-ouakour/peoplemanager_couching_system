@@ -66,6 +66,8 @@ CONCEPTS: Dict[str, Dict[str, Any]] = {
         "vapi_assistant_id_env": "VAPI_PM_ASSISTANT_ID",
         "vapi_phone_number_id_env": "VAPI_PM_PHONE_NUMBER_ID",
         "supabase_user_id_col": "user_id",
+        # PM's Supabase project has no leave table, so leave cannot be checked for PM advisers yet.
+        "supabase_leave_table": None,
     },
     "t_and_b": {
         **_SHARED_MONGO,
@@ -84,6 +86,8 @@ CONCEPTS: Dict[str, Dict[str, Any]] = {
         "supabase_peoplemanager_id_col": "peoplemanager_id",
         "vapi_assistant_id_env": "VAPI_TB_ASSISTANT_ID",
         "vapi_phone_number_id_env": "VAPI_TB_PHONE_NUMBER_ID",
+        # Approved leave (leave_requests.user_id = users.id); advisers on leave today are not dialled.
+        "supabase_leave_table": "leave_requests",
     },
 }
 
@@ -124,6 +128,8 @@ class ResolvedConcept:
     supabase_service_role_key: str
     vapi_assistant_id: str
     vapi_phone_number_id: Optional[str]
+    # Supabase table of leave requests, or None when the concept's project has no leave data.
+    supabase_leave_table: Optional[str] = None
 
 
 def list_concept_ids() -> list[str]:
