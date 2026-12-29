@@ -41,6 +41,7 @@ No coaching call or redial goes out on a weekend, a bank holiday, or to an advis
 - **Bank holidays:** `working_days.py` holds the England and Wales list (2026–2027; add each new year from gov.uk). `COACHING_EXTRA_NON_WORKING_DAYS=YYYY-MM-DD,...` adds more days off. When a concept's Supabase project has a `bank_holidays` table (T&B CRM), it is checked as well; People Manager's project has none, so the built-in list alone applies there.
 - **Leave:** per concept, `supabase_leave_table` in `concepts.py`. T&B reads `leave_requests` (`user_id` = `users.id`, `status = 'approved'`, `start_date <= today <= end_date`); half days count as leave. If the lookup fails, that adviser is skipped (`reason=leave_lookup_failed`). People Manager has no leave data yet (`supabase_leave_table: None`), so PM advisers are **not** checked for leave.
 - **Recalls:** `process_recalls_for_today()` returns before redialling on a weekend or bank holiday, even with `RECALL_POLL_IGNORE_LONDON_HOURS=1`.
+- **Day reviewed:** the default `run_date` is the last working day before today (`dates_london.previous_working_day`), skipping weekends, bank holidays and `COACHING_EXTRA_NON_WORKING_DAYS`. With 29–31 Dec 2026 and 4 Jan 2027 set as extra days off, the 5 Jan call reviews 24 Dec. `OVERRIDE_RUN_DATE` still wins.
 
 ### 3.1 When the batch starts outside the window
 
