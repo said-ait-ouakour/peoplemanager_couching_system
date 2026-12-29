@@ -1,4 +1,4 @@
-"""Business run date helpers in Europe/London (previous working day)."""
+"""Business run date helpers in Europe/London (previous working day, skipping weekends and days off)."""
 
 from __future__ import annotations
 
@@ -6,23 +6,32 @@ from datetime import date, datetime, timedelta, time, timezone
 from typing import Optional, Tuple, Union
 from zoneinfo import ZoneInfo
 
+from working_days import EXTRA_NON_WORKING_DAYS_ENV, is_non_working_day
+
 LONDON = ZoneInfo("Europe/London")
+
+# Guards against a misconfigured day-off list looping forever.
+_MAX_LOOKBACK_DAYS = 60
 
 
 def previous_working_day(d: date) -> date:
     """
-    Previous working day relative to `d`.
+    Last working day before `d`: skips weekends, England and Wales bank holidays and the extra
+    days off in COACHING_EXTRA_NON_WORKING_DAYS (see ``working_days``).
 
-    - Monday -> previous Friday
-    - Sunday -> previous Friday
-    - Tuesday-Saturday -> previous calendar day
+    - Tuesday after an ordinary Monday -> Monday
+    - Monday -> previous Friday (or earlier if that Friday was a bank holiday)
+    - Tuesday 5 Jan 2027 with 29-31 Dec and 4 Jan as extra days off -> Thursday 24 Dec 2026
     """
-    weekday = d.weekday()  # Monday=0 ... Sunday=6
-    if weekday == 0:  # Monday
-        return d - timedelta(days=3)
-    if weekday == 6:  # Sunday
-        return d - timedelta(days=2)
-    return d - timedelta(days=1)
+    prev = d - timedelta(days=1)
+    for _ in range(_MAX_LOOKBACK_DAYS):
+        if not is_non_working_day(prev):
+            return prev
+        prev -= timedelta(days=1)
+    raise RuntimeError(
+        f"No working day in the {_MAX_LOOKBACK_DAYS} days before {d.isoformat()}; "
+        f"check {EXTRA_NON_WORKING_DAYS_ENV}"
+    )
 
 
 def london_today_date() -> date:
